@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -47,6 +48,12 @@ class Config:
     cleanup: bool = True            # 残缺碎片清理
     cleanup_chars: str = CLEANUP_LEAD_CHARS
     probes: list = field(default_factory=list)  # 探针词列表
+    jsonl_field: str = ""           # 非空时: jsonl 文件按此字段提取文本
+
+    def __post_init__(self):
+        # 指定了 jsonl 字段则自动把 jsonl 纳入扫描扩展名
+        if self.jsonl_field and "jsonl" not in {e.strip().lower() for e in self.exts.split(",")}:
+            self.exts += ",jsonl"
 
 
 @dataclass
@@ -98,9 +105,29 @@ class Discovery:
         runs = []
         for f in files:
             text = self._read_text(f)
-            if text:
+            if not text:
+                continue
+            if f.lower().endswith(".jsonl") and cfg.jsonl_field:
+                runs.extend(self._jsonl_runs(text, cfg.jsonl_field))
+            else:
                 runs.extend(CJK_RUN.findall(text))
         self.n_files = len(files)
+        return runs
+
+    @staticmethod
+    def _jsonl_runs(text, field):
+        """从 jsonl 每行 JSON 对象中提取指定字段的文本。"""
+        runs = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                v = json.loads(line).get(field)
+            except (json.JSONDecodeError, AttributeError):
+                continue
+            if isinstance(v, str):
+                runs.extend(CJK_RUN.findall(v))
         return runs
 
     # ---------- 主流程 ----------
@@ -123,6 +150,8 @@ class Discovery:
                     grams[run[i:i + n]] += 1
         self.grams, self.unigram = grams, unigram
         self.total = sum(unigram.values())
+        if self.total == 0:
+            raise SystemExit("语料为空: 未在 [%s] 的 --exts(%s) 文件中找到文本" % (cfg.corpus, cfg.exts))
         self.funnel.append(("唯一 n-gram", len(grams)))
 
         # ① 频次过滤
@@ -137,15 +166,13 @@ class Discovery:
         self.left, self.right = self.build_neighbors(set(scored))
         stats, n_ent_pass, n_exempt = [], 0, 0
         for w, p in scored.items():
-            lcnt, rcnt = self.left[w], self.right[w]
-            le, re_ = entropy(lcnt), entropy(rcnt)
-            if le >= cfg.min_ent and re_ >= cfg.min_ent:
-                stats.append(WordStat(w, self.cnt(w), p, le, re_, True, "通过"))
-                n_ent_pass += 1
-            elif cfg.use_exempt and p >= cfg.exempt_pmi and self.cnt(w) >= cfg.exempt_freq \
-                    and self._truncated(le, lcnt) and self._truncated(re_, rcnt):
-                stats.append(WordStat(w, self.cnt(w), p, le, re_, True, "豁免(高PMI)"))
-                n_exempt += 1
+            passed, how, le, re_ = self._judge(w, p, self.cnt(w), self.left[w], self.right[w])
+            if passed:
+                stats.append(WordStat(w, self.cnt(w), p, le, re_, True, how))
+                if how == "通过":
+                    n_ent_pass += 1
+                else:
+                    n_exempt += 1
         self.funnel.append(("左右熵 >= %.1f" % cfg.min_ent, n_ent_pass))
         if cfg.use_exempt:
             self.funnel.append(("高PMI豁免", n_exempt))
@@ -210,16 +237,12 @@ class Discovery:
         le, re_ = entropy(lcnt), entropy(rcnt)
         if freq < cfg.min_freq:
             how = "落选: 频次 %d < %d" % (freq, cfg.min_freq)
+            passed = False
         elif p < cfg.min_pmi:
             how = "落选: PMI %.2f < %.1f" % (p, cfg.min_pmi)
-        elif le >= cfg.min_ent and re_ >= cfg.min_ent:
-            how = "通过"
-        elif cfg.use_exempt and p >= cfg.exempt_pmi and freq >= cfg.exempt_freq \
-                and self._truncated(le, lcnt) and self._truncated(re_, rcnt):
-            how = "豁免通过(熵 %.2f/%.2f 不达线但 PMI 高且邻字样本极少)" % (le, re_)
+            passed = False
         else:
-            how = "落选: 熵 %.2f/%.2f < %.1f" % (le, re_, cfg.min_ent)
-        passed = how.startswith("通过") or how.startswith("豁免")
+            passed, how, le, re_ = self._judge(w, p, freq, lcnt, rcnt)
         # 后置过滤同样影响最终结果, 探针如实标注
         if passed:
             notes = []
@@ -231,6 +254,17 @@ class Discovery:
                 how += ", 但" + "、".join(notes)
                 passed = False
         return WordStat(w, freq, p, le, re_, passed, how)
+
+    def _judge(self, w, p, freq, lcnt, rcnt):
+        """熵检查 + 豁免的统一判定, 返回 (passed, how, left_ent, right_ent)。"""
+        cfg = self.cfg
+        le, re_ = entropy(lcnt), entropy(rcnt)
+        if le >= cfg.min_ent and re_ >= cfg.min_ent:
+            return True, "通过", le, re_
+        if (cfg.use_exempt and p >= cfg.exempt_pmi and freq >= cfg.exempt_freq
+                and self._truncated(le, lcnt) and self._truncated(re_, rcnt)):
+            return True, "豁免(高PMI)", le, re_
+        return False, "落选: 熵 %.2f/%.2f < %.1f" % (le, re_, cfg.min_ent), le, re_
 
     def _truncated(self, ent_val, counter):
         """一侧是否"健康": 熵达标, 或不达标但邻字样本极少(标点截断特征, 可豁免)。"""

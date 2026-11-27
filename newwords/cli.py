@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import os
 
 from . import __version__
@@ -30,8 +31,13 @@ def main(argv=None):
     ap.add_argument("--cleanup-chars", default=CLEANUP_LEAD_CHARS,
                     help="碎片清理字集: 以这些字开头的候选被删除")
     ap.add_argument("--probe", default="", help="探针词(逗号分隔): 报告其指标与入选/落选原因")
+    ap.add_argument("--jsonl-field", default="",
+                    help="jsonl 输入时提取该字段的文本(如 question/text), 自动启用 .jsonl 扫描")
     ap.add_argument("--version", action="version", version="newwords " + __version__)
     args = ap.parse_args(argv)
+
+    if not os.path.exists(args.corpus):
+        raise SystemExit("语料路径不存在: " + args.corpus)
 
     cfg = Config(
         corpus=args.corpus, out=args.out, exts=args.exts, max_len=args.max_len,
@@ -41,10 +47,10 @@ def main(argv=None):
         use_exempt=not args.no_exempt, func_filter=not args.no_func_filter,
         cleanup=not args.no_cleanup, cleanup_chars=args.cleanup_chars,
         probes=[p.strip() for p in args.probe.split(",") if p.strip()],
+        jsonl_field=args.jsonl_field,
     )
     disc = Discovery(cfg).run()
 
-    os.makedirs(cfg.out, exist_ok=True)
     paths = write_outputs(cfg, disc)
 
     print("\n== 漏斗 ==")
@@ -66,7 +72,24 @@ def _fmt(row):
     return "%s\t%d\t%.2f\t%.2f\t%.2f\t%s\n" % (w, f, p, le, re_, how)
 
 
+def _jieba_suggest_freq():
+    """装了 jieba 就用 suggest_freq 标度词频。
+    jieba 内置词典按 6000 万语料标度, 原始计数太小可能压不过内置词;
+    对 jieba 已认识的词, 保留其内置词频(避免 userdict 反而把词频调低)。"""
+    try:
+        import jieba
+
+        def sug(w):
+            cur = jieba.dt.FREQ.get(w, 0)  # FREQ 在默认分词器实例 dt 上
+            return max(2, int(jieba.suggest_freq(w, tune=False)), int(cur))
+
+        return sug
+    except Exception:
+        return None
+
+
 def write_outputs(cfg, disc):
+    os.makedirs(cfg.out, exist_ok=True)
     rows = [(s.word, s.freq, s.pmi, s.left_ent, s.right_ent, s.how) for s in disc.stats]
     header = "词\t频次\tPMI\t左熵\t右熵\t通过方式\n"
 
@@ -81,26 +104,41 @@ def write_outputs(cfg, disc):
         fo.write("排名\t" + header)
         fo.writelines("%d\t%s" % (i, _fmt(r)) for i, r in enumerate(multi, 1))
 
-    p3 = os.path.join(cfg.out, "dict.txt")  # jieba.load_userdict 直接可用
+    sug = _jieba_suggest_freq()
+    dict_note = ("jieba.suggest_freq 标度" if sug
+                 else "语料原始计数(未安装 jieba; 若直接 jieba.load_userdict 建议先 pip install jieba 后重跑)")
+    p3 = os.path.join(cfg.out, "dict.txt")
     with open(p3, "w", encoding="utf-8") as fo:
-        fo.writelines("%s %d\n" % (w, f) for w, f, *_ in rows)
+        for w, f, *_ in rows:
+            fo.write("%s %d\n" % (w, sug(w) if sug else f))
 
     p4 = os.path.join(cfg.out, "report.md")
     with open(p4, "w", encoding="utf-8") as fo:
-        fo.write(render_report(cfg, disc, rows))
-    return [p1, p2, p3, p4]
+        fo.write(render_report(cfg, disc, rows, dict_note))
+
+    # Excel 审校友好: utf-8-sig 让 Excel 双击直接正确显示中文
+    p5 = os.path.join(cfg.out, "candidates.csv")
+    with open(p5, "w", encoding="utf-8-sig", newline="") as fo:
+        wr = csv.writer(fo)
+        wr.writerow(["词", "频次", "PMI", "左熵", "右熵", "通过方式"])
+        for w, f, p, le, re_, how in rows:
+            wr.writerow([w, f, "%.2f" % p, "%.2f" % le, "%.2f" % re_, how])
+
+    return [p1, p2, p3, p4, p5]
 
 
-def render_report(cfg, disc, rows):
+def render_report(cfg, disc, rows, dict_note):
     L = []
     L.append("# 新词发现报告\n")
     L.append("- 语料: `%s`" % cfg.corpus)
     L.append("- 参数: max_len=%d, min_freq=%d, min_pmi=%.1f, min_ent=%.1f"
              % (cfg.max_len, cfg.min_freq, cfg.min_pmi, cfg.min_ent))
-    L.append("- 豁免: %s (PMI >= %.1f 且频次 >= %d)"
-             % ("开" if cfg.use_exempt else "关", cfg.exempt_pmi, cfg.exempt_freq))
+    L.append("- 豁免: %s (PMI >= %.1f 且频次 >= %d, 邻字样本 <= %d)"
+             % ("开" if cfg.use_exempt else "关", cfg.exempt_pmi, cfg.exempt_freq,
+                cfg.exempt_max_samples))
     L.append("- 后置: 功能字过滤=%s, 碎片清理=%s"
              % ("开" if cfg.func_filter else "关", "开" if cfg.cleanup else "关"))
+    L.append("- dict.txt 词频: %s" % dict_note)
     L.append("- 总耗时: %.1fs\n" % disc.timings["总耗时(s)"])
 
     L.append("## 漏斗\n")
@@ -108,6 +146,14 @@ def render_report(cfg, disc, rows):
     L.append("|---|---|")
     for name, v in disc.funnel:
         L.append("| %s | %s |" % (name, v))
+
+    from collections import Counter as _Counter
+    bylen = _Counter(len(r[0]) for r in rows)
+    L.append("\n## 长度分布\n")
+    L.append("| 长度 | 数量 |")
+    L.append("|---|---|")
+    for n in sorted(bylen):
+        L.append("| %d 字 | %d |" % (n, bylen[n]))
 
     def table(title, sub):
         L.append("\n## %s\n" % title)
@@ -129,7 +175,8 @@ def render_report(cfg, disc, rows):
 
     L.append("\n## 产出文件\n")
     L.append("- `candidates.txt`: 全部通过词, 按频次降序, 含全部指标")
+    L.append("- `candidates.csv`: 同上, utf-8-sig 编码, Excel 双击可直接打开审校")
     L.append("- `ranked_multi.txt`: 词典建设榜(len>=3 多字词, 按频次), 人工审阅用")
-    L.append("- `dict.txt`: 词+频次格式, 可直接 `jieba.load_userdict()` 或转 HanLP dict_force")
+    L.append("- `dict.txt`: 词+词频(%s), 可直接 `jieba.load_userdict()` 或转 HanLP dict_force" % dict_note)
     L.append("- `report.md`: 本报告")
     return "\n".join(L) + "\n"

@@ -39,6 +39,9 @@ newwords --corpus corpus --out out \
   --min-freq 20 --min-pmi 3.5 --min-ent 0.8 --max-len 8 \
   --probe 应救尽救,应养尽养,分级负责
 
+# jsonl 输入(如 KE 管线数据): 指定提取字段
+newwords --corpus qa_data --jsonl-field question --out out
+
 # 复现无豁免行为(看误杀)/关闭后置过滤
 newwords --corpus corpus --no-exempt --no-func-filter --no-cleanup
 ```
@@ -61,15 +64,25 @@ newwords --corpus corpus --no-exempt --no-func-filter --no-cleanup
 | `--no-cleanup` | 关 | 关闭碎片清理 |
 | `--cleanup-chars` | 见代码 | 碎片清理字集 |
 | `--probe` | 无 | 探针词，逗号分隔，诊断入选/落选原因 |
+| `--jsonl-field` | 无 | jsonl 文件按此字段提取文本，自动启用 `.jsonl` 扫描 |
 
 ## 产出文件
 
 | 文件 | 内容 |
 |---|---|
 | `candidates.txt` | 全部通过词，按频次降序，含频次/PMI/左右熵/通过方式 |
+| `candidates.csv` | 同上，utf-8-sig 编码，Excel 双击直接打开（审校友好） |
 | `ranked_multi.txt` | 词典建设榜（len≥3 多字词），人工审阅用 |
-| `dict.txt` | `词 频次` 格式，直接 `jieba.load_userdict()` 可用 |
-| `report.md` | 本次运行的配置、漏斗、TOP 榜、探针诊断 |
+| `dict.txt` | `词 词频`：装了 jieba 时自动用 `suggest_freq` 标度（原始计数太小会压不过 jieba 内置词），直接 `jieba.load_userdict()` 可用 |
+| `report.md` | 本次运行的配置、漏斗、分布、TOP 榜、探针诊断 |
+
+## 测试
+
+```bash
+python -m unittest discover -s tests
+```
+
+合成语料冒烟测试覆盖：术语入选、标点截断词豁免、碎片拒绝、产出文件、空语料报错。
 
 ## 已知局限
 

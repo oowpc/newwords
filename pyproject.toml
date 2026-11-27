@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "newwords"
-version = "0.1.0"
+version = "0.2.0"
 description = "无监督中文新词发现: 频次 + 凝固度(PMI) + 左右邻字熵"
 requires-python = ">=3.9"
 readme = "README.md"
